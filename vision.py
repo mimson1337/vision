@@ -35,6 +35,12 @@ try:
 except Exception as e:
     YOLO = None
 
+# Try to import DeepSORT
+try:
+    from deep_sort_realtime.deepsort_tracker import DeepSort
+except Exception:
+    DeepSort = None
+
 
 @dataclass
 class DetectedObject:
@@ -100,12 +106,14 @@ class DeepSORTTracker:
             raise ImportError('deep-sort-realtime not available. Install with `pip install deep-sort-realtime`.')
         
         self.deepsort = DeepSort(
-            model_type="mobilenet",
             max_age=max_lost,
+            n_init=3,
             nms_max_overlap=0.5,
-            max_iou_distance=0.7
+            max_iou_distance=0.7,
+            embedder='mobilenet',
+            embedder_gpu=False,  # Use CPU by default
+            half=False  # Full precision on CPU
         )
-        self.next_object_id = 0
     
     def update(self, detections_with_scores, frame):
         """
@@ -133,7 +141,9 @@ class DeepSORTTracker:
         for track in tracks:
             if not track.is_confirmed():
                 continue
-            x1, y1, x2, y2 = track.bbox
+            # DeepSORT track.to_ltrb() returns [left, top, right, bottom]
+            ltrb = track.to_ltrb()
+            x1, y1, x2, y2 = int(ltrb[0]), int(ltrb[1]), int(ltrb[2]), int(ltrb[3])
             cx = int((x1 + x2) / 2)
             cy = int((y1 + y2) / 2)
             id_to_centroid[track.track_id] = (cx, cy)
@@ -178,55 +188,6 @@ class YOLOv8Tracker:
                 cy = int((y1 + y2) / 2)
                 track_id = int(track_id.cpu().numpy())
                 id_to_centroid[track_id] = (cx, cy)
-        
-        return id_to_centroid
-
-
-class DeepSORTTracker:
-    """Wrapper around DeepSORT for better multi-object tracking."""
-    
-    def __init__(self, max_lost=30):
-        if DeepSort is None:
-            raise ImportError('deep-sort-realtime not available. Install with `pip install deep-sort-realtime`.')
-        
-        self.deepsort = DeepSort(
-            model_type="mobilenet",
-            max_age=max_lost,
-            nms_max_overlap=0.5,
-            max_iou_distance=0.7
-        )
-        self.next_object_id = 0
-    
-    def update(self, detections_with_scores, frame):
-        """
-        Update tracker with detections.
-        
-        Args:
-            detections_with_scores: list of (bbox, score) tuples where bbox is (x1,y1,x2,y2)
-            frame: raw frame for DeepSORT feature extraction
-        
-        Returns:
-            dict: {id: centroid}
-        """
-        # Format for DeepSORT: list of ([x1,y1,w,h], score)
-        detections = []
-        for (x1, y1, x2, y2), score in detections_with_scores:
-            w = x2 - x1
-            h = y2 - y1
-            detections.append(([x1, y1, w, h], score, None))  # None for class info
-        
-        # Update DeepSORT
-        tracks = self.deepsort.update_tracks(detections, frame=frame)
-        
-        # Convert to centroid format
-        id_to_centroid = {}
-        for track in tracks:
-            if not track.is_confirmed():
-                continue
-            x1, y1, x2, y2 = track.bbox
-            cx = int((x1 + x2) / 2)
-            cy = int((y1 + y2) / 2)
-            id_to_centroid[track.track_id] = (cx, cy)
         
         return id_to_centroid
 
@@ -414,6 +375,7 @@ def parse_args():
     parser.add_argument('--device', type=str, default='cpu', help='cpu or cuda (use cpu for better compatibility)')
     parser.add_argument('--imgsz', type=int, default=416, help='Inference image size (lower for CPU: 320-416)')
     parser.add_argument('--conf', type=float, default=0.4, help='Confidence threshold for detections (0.0-1.0)')
+    parser.add_argument('--conf-car', type=float, default=0.6, help='Confidence threshold for cars only (overrides --conf)')
     parser.add_argument('--min-area', type=int, default=100, help='Minimum bbox area to process (pixels)')
     parser.add_argument('--fps', type=float, default=None, help='If known, override input video FPS')
     parser.add_argument('--ppm', type=float, default=None, help='Pixels per meter (for absolute speed). Optional')
@@ -421,6 +383,7 @@ def parse_args():
     parser.add_argument('--save_csv', dest='save_csv', action='store_true', help='Save per-object speeds to CSV')
     parser.add_argument('--skip-frames', type=int, default=1, help='Process every N-th frame (speedup)')
     parser.add_argument('--max-lost', type=int, default=60, help='Max frames to track lost object (increase for stationary objects)')
+    parser.add_argument('--tracker', type=str, default='centroid', choices=['centroid', 'deepsort'], help='Tracker type: centroid (SimpleCentroidTracker) or deepsort (DeepSORT)')
     parser.add_argument('--show', action='store_true', help='Show live preview (may slow down processing)')
     parser.add_argument('--start-frame', type=int, default=0, help='Start processing from frame N (0-indexed)')
     parser.add_argument('--max-frames', type=int, default=None, help='Process maximum N frames (useful for testing)')
@@ -461,7 +424,15 @@ def main():
             return
 
         detector = YOLODetector(args.model, device=args.device, classes_keep=None, conf_threshold=args.conf)
-        tracker = SimpleCentroidTracker(max_lost=args.max_lost)
+        
+        # Select tracker based on argument
+        if args.tracker == 'deepsort':
+            print(f'Tracker: DeepSORT')
+            tracker = DeepSORTTracker(max_lost=args.max_lost)
+        else:
+            print(f'Tracker: SimpleCentroidTracker')
+            tracker = SimpleCentroidTracker(max_lost=args.max_lost)
+        
         flow_analyzer = OpticalFlowAnalyzer()
 
         prev_gray = None
@@ -539,9 +510,14 @@ def main():
                 x1, y1, x2, y2 = d['bbox']
                 area = (x2 - x1) * (y2 - y1)
                 cls_name_lower = d['class'].lower()
+                confidence = d['score']
                 
                 # Only keep vehicle classes
                 is_vehicle = any(keyword in cls_name_lower for keyword in VEHICLE_KEYWORDS)
+                
+                # Apply higher confidence threshold for cars
+                if cls_name_lower == 'car' and confidence < args.conf_car:
+                    continue
                 
                 if area >= args.min_area and is_vehicle:
                     filtered_detections.append(d)
@@ -549,8 +525,14 @@ def main():
             bboxes = [d['bbox'] for d in filtered_detections]
             classes = [d['class'] for d in filtered_detections]
 
-            # Update tracker
-            id_to_centroid = tracker.update(bboxes)
+            # Update tracker - different format for DeepSORT vs SimpleCentroid
+            if args.tracker == 'deepsort':
+                # DeepSORT expects [(bbox, score), ...] and frame
+                detections_with_scores = [(d['bbox'], d.get('confidence', 0.8)) for d in filtered_detections]
+                id_to_centroid = tracker.update(detections_with_scores, frame=frame)
+            else:
+                # SimpleCentroid expects just bboxes
+                id_to_centroid = tracker.update(bboxes)
 
             # reconcile detections -> ids by nearest centroid
             id_assignments = {}
